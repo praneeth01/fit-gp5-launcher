@@ -48,6 +48,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import io.github.sceneview.Scene
+import io.github.sceneview.math.Position
+import io.github.sceneview.node.ModelNode
+import io.github.sceneview.rememberCameraManipulator
+import io.github.sceneview.rememberCameraNode
+import io.github.sceneview.rememberEngine
+import io.github.sceneview.rememberMainLightNode
+import io.github.sceneview.rememberModelLoader
+import io.github.sceneview.rememberNode
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.*
@@ -360,7 +369,7 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                         }
                     }
 
-                    // HONDA FIT GP5 STAGE (Phase 2: Plug in SceneView .glb 3D model here)
+                    // HONDA FIT GP5 3D STAGE (360° Touch Rotation)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -372,28 +381,55 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                                     else listOf(Color(0xFFDDE3EC), Color(0xFFF3F6FA))
                                 )
                             )
-                            .border(1.dp, subTextColor.copy(alpha = 0.2f), RoundedCornerShape(20.dp)),
-                        contentAlignment = Alignment.Center
+                            .border(1.dp, subTextColor.copy(alpha = 0.2f), RoundedCornerShape(20.dp))
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                imageVector = Icons.Default.DirectionsCar,
-                                contentDescription = null,
-                                tint = if (isNightMode) Color.White else Color(0xFF1F2937),
-                                modifier = Modifier.size(72.dp)
-                            )
-                            Text(
-                                text = "HONDA FIT GP5 • PEARL WHITE",
-                                color = textColor,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
-                            )
-                            Text(
-                                text = if (isNightMode) "Headlights & Low Beam ON" else "Day Studio Mode • Ready for 3D .glb",
-                                color = if (isNightMode) accent else subTextColor,
-                                fontSize = 12.sp
-                            )
+                        val engine = rememberEngine()
+                        val modelLoader = rememberModelLoader(engine)
+                        val cameraNode = rememberCameraNode(engine).apply {
+                            position = Position(x = 0.0f, y = 0.45f, z = 2.1f)
                         }
+                        val centerNode = rememberNode(engine)
+                        val cameraManipulator = rememberCameraManipulator(
+                            orbitHomePosition = cameraNode.worldPosition,
+                            targetPosition = centerNode.worldPosition
+                        )
+                        val mainLightNode = rememberMainLightNode(engine) {
+                            intensity = if (isNightMode) 65_000f else 120_000f
+                        }
+
+                        Scene(
+                            modifier = Modifier.fillMaxSize(),
+                            engine = engine,
+                            modelLoader = modelLoader,
+                            cameraNode = cameraNode,
+                            cameraManipulator = cameraManipulator,
+                            mainLightNode = mainLightNode,
+                            isOpaque = false,
+                            childNodes = listOf(
+                                centerNode,
+                                rememberNode(engine) {
+                                    addChildNode(
+                                        ModelNode(
+                                            modelInstance = modelLoader.createModelInstance(
+                                                assetFileLocation = "models/fit_gp5.glb"
+                                            ),
+                                            scaleToUnits = 1.65f
+                                        )
+                                    )
+                                }
+                            )
+                        )
+
+                        // Bottom Label Overlay
+                        Text(
+                            text = if (isNightMode) "HONDA FIT GP5 • NIGHT MODE" else "HONDA FIT GP5 • DRAG TO ROTATE 360°",
+                            color = if (isNightMode) accent else subTextColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp)
+                        )
                     }
                 }
             }
