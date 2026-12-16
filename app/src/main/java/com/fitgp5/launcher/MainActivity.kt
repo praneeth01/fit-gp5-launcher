@@ -20,6 +20,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,8 +41,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,6 +56,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.sceneview.Scene
 import io.github.sceneview.math.Position
+import io.github.sceneview.math.Rotation
 import io.github.sceneview.node.ModelNode
 import io.github.sceneview.rememberCameraManipulator
 import io.github.sceneview.rememberCameraNode
@@ -60,17 +64,25 @@ import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberMainLightNode
 import io.github.sceneview.rememberModelLoader
 import io.github.sceneview.rememberNode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-enum class LauncherStyle(val label: String, val accent: Color) {
-    CLASSIC("Classic", Color(0xFFFF6D00)),
-    SPORT("Sport", Color(0xFFE53935)),
-    SKYLINE("Skyline", Color(0xFFFF9100))
+enum class LauncherStyle(
+    val label: String,
+    val accent: Color,
+    val glowSecondary: Color
+) {
+    CLASSIC("Classic", Color(0xFFFF6D00), Color(0xFFFF9E40)),
+    SPORT("Sport", Color(0xFFE53935), Color(0xFFFF1744)),
+    SKYLINE("Skyline", Color(0xFF00B0FF), Color(0xFFFF6D00))
 }
 
 data class InstalledApp(val name: String, val packageName: String)
@@ -85,29 +97,37 @@ class MainActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
-        val systemNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         setContent {
-            // Default to Night studio look if system is night, or toggle anytime
-            FitGP5LauncherApp(initialNightMode = true)
+            FitGP5LauncherApp()
         }
     }
 }
 
 @SuppressLint("MissingPermission")
 @Composable
-fun FitGP5LauncherApp(initialNightMode: Boolean) {
+fun FitGP5LauncherApp() {
     val context = LocalContext.current
-    var isNightMode by remember { mutableStateOf(initialNightMode) }
+    val config = LocalConfiguration.current
+    val systemNight = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    // Auto-syncs when Car Headlights trigger system Night Mode, still manually toggleable
+    var isNightMode by remember(systemNight) { mutableStateOf(true) }
     var currentStyle by remember { mutableStateOf(LauncherStyle.CLASSIC) }
+    var isAutoRotate by remember { mutableStateOf(true) }
     var showAppDrawer by remember { mutableStateOf(false) }
 
-    // GPS Telemetry
+    // GPS Telemetry & Brake Detection
     var speedKmh by remember { mutableIntStateOf(0) }
+    var isBraking by remember { mutableStateOf(false) }
     var tripKm by remember { mutableFloatStateOf(0f) }
     var driveMinutes by remember { mutableIntStateOf(0) }
     var heading by remember { mutableStateOf("E") }
     var speedLimit by remember { mutableIntStateOf(80) }
     var lastAlertTime by remember { mutableLongStateOf(0L) }
+    var currentLat by remember { mutableDoubleStateOf(6.7132) } // Default Panadura/Colombo
+    var currentLon by remember { mutableDoubleStateOf(79.9026) }
+    var weatherTemp by remember { mutableStateOf("--°C") }
+
     var hasLocationPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -124,6 +144,15 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
         }
     }
 
+    // Live Weather Fetch (Free Open-Meteo API, updates every 15 mins)
+    LaunchedEffect(Unit) {
+        while (true) {
+            val temp = fetchWeatherTemp(currentLat, currentLon)
+            if (temp != null) weatherTemp = temp
+            delay(15 * 60 * 1000L)
+        }
+    }
+
     // Clock, Greeting & Drive Timer
     var timeMain by remember { mutableStateOf("12:00") }
     var timeAmPm by remember { mutableStateOf("PM") }
@@ -134,8 +163,7 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
         val startMs = System.currentTimeMillis()
         while (true) {
             val now = Date()
-            val cal = Calendar.getInstance()
-            val hour = cal.get(Calendar.HOUR_OF_DAY)
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
             greeting = when (hour) {
                 in 5..11 -> "Good morning"
                 in 12..16 -> "Good afternoon"
@@ -149,13 +177,30 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
         }
     }
 
-    // Live GPS Listener + Speed Alert Chime
+    // Auto-clear brake light after 1.5s
+    LaunchedEffect(isBraking) {
+        if (isBraking) {
+            delay(1500)
+            isBraking = false
+        }
+    }
+
+    // Live GPS Listener + Speed Alert Chime + Brake Detection
     DisposableEffect(hasLocationPermission) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         var lastLocation: Location? = null
+        var prevSpeed = 0
+
         val listener = LocationListener { loc ->
             val kmh = (loc.speed * 3.6f).roundToInt()
+            if (prevSpeed - kmh >= 4 && prevSpeed > 8) {
+                isBraking = true
+            }
+            prevSpeed = kmh
             speedKmh = kmh
+            currentLat = loc.latitude
+            currentLon = loc.longitude
+
             if (lastLocation != null && loc.accuracy < 30f) {
                 val dist = lastLocation!!.distanceTo(loc)
                 if (dist > 2f) tripKm += dist / 1000f
@@ -180,11 +225,24 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
         onDispose { locationManager.removeUpdates(listener) }
     }
 
-    // Theme Palette (Matches Screenshot Dark Studio & Light Studio)
-    val bgTop = if (isNightMode) Color(0xFF0A0C10) else Color(0xFFE9EDF2)
-    val bgBottom = if (isNightMode) Color(0xFF050608) else Color(0xFFF6F8FA)
-    val cardColor = if (isNightMode) Color(0xFF13161B).copy(alpha = 0.86f) else Color.White.copy(alpha = 0.88f)
-    val borderColor = if (isNightMode) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f)
+    // Pulsing Red Alert when over speed limit
+    val isOverSpeed = speedKmh > speedLimit
+    val infiniteTransition = rememberInfiniteTransition(label = "alert")
+    val alertPulse by infiniteTransition.animateFloat(
+        initialValue = 0.2f,
+        targetValue = 0.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse"
+    )
+
+    // Theme Palette
+    val bgTop = if (isNightMode) Color(0xFF07090D) else Color(0xFFE6EBF2)
+    val bgBottom = if (isNightMode) Color(0xFF030406) else Color(0xFFF5F7FA)
+    val cardColor = if (isNightMode) Color(0xFF11151C).copy(alpha = 0.82f) else Color.White.copy(alpha = 0.86f)
+    val borderColor = if (isNightMode) Color.White.copy(alpha = 0.13f) else Color.Black.copy(alpha = 0.08f)
     val textColor = if (isNightMode) Color(0xFFF3F4F6) else Color(0xFF111827)
     val subTextColor = if (isNightMode) Color(0xFF9CA3AF) else Color(0xFF6B7280)
     val accent = currentStyle.accent
@@ -194,20 +252,13 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
     ) {
-        // Subtle Ambient Studio Glow behind the Car (just like the reference)
-        if (isNightMode) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(accent.copy(alpha = 0.14f), Color.Transparent),
-                            center = Offset(1150f, 620f),
-                            radius = 650f
-                        )
-                    )
-            )
-        }
+        // 0. STUDIO GARAGE / SKYLINE BACKGROUND LAYER
+        StudioBackgroundCanvas(
+            isNightMode = isNightMode,
+            accent = if (isOverSpeed) Color(0xFFEF4444) else accent,
+            secondaryGlow = currentStyle.glowSecondary,
+            alertAlpha = if (isOverSpeed) alertPulse else 0f
+        )
 
         Column(
             modifier = Modifier
@@ -250,15 +301,39 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                         )
                     }
 
-                    // Right: Radio, Style, Night/Day Pill
+                    // Right: Weather, 3D Auto-Rotate, Style, Night/Day Pill
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircleTopButton(Icons.Default.Radio, cardColor, borderColor, textColor) {
-                            launchPackage(context, "com.android.fmradio")
+                        // Weather Pill
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(cardColor)
+                                .border(1.dp, borderColor, RoundedCornerShape(18.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Cloud, null, tint = accent, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(weatherTemp, color = textColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
+
+                        // 3D Auto-Rotate Toggle
+                        CircleTopButton(
+                            icon = Icons.Default.ThreeSixty,
+                            bg = if (isAutoRotate) accent.copy(alpha = 0.22f) else cardColor,
+                            border = if (isAutoRotate) accent else borderColor,
+                            tint = if (isAutoRotate) accent else subTextColor
+                        ) {
+                            isAutoRotate = !isAutoRotate
+                        }
+
+                        // Style Switcher
                         CircleTopButton(Icons.Default.Palette, cardColor, borderColor, accent) {
                             val next = (currentStyle.ordinal + 1) % LauncherStyle.entries.size
                             currentStyle = LauncherStyle.entries[next]
                         }
+
+                        // Night / Day & Headlights Toggle
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(20.dp))
@@ -271,7 +346,7 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                             Icon(
                                 imageVector = if (isNightMode) Icons.Default.Nightlight else Icons.Default.WbSunny,
                                 contentDescription = null,
-                                tint = textColor,
+                                tint = if (isNightMode) Color(0xFFFFD54F) else accent,
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(Modifier.width(6.dp))
@@ -304,14 +379,28 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(16.dp))
                         .background(cardColor)
-                        .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+                        .border(1.dp, if (isOverSpeed) Color.Red else borderColor, RoundedCornerShape(16.dp))
                         .padding(14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("SPEED", color = subTextColor, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
-                        Text("LIM $speedLimit", color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "LIM $speedLimit",
+                            color = if (isOverSpeed) Color.Red else accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                // Tap to cycle speed limit: 60 -> 80 -> 100 -> 120
+                                speedLimit = when (speedLimit) {
+                                    60 -> 80
+                                    80 -> 100
+                                    100 -> 120
+                                    else -> 60
+                                }
+                            }
+                        )
                     }
 
                     // Segmented LED Gauge
@@ -343,7 +432,7 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                                     (center.y + outerR * sin(rad)).toFloat()
                                 )
                                 val tickColor = when {
-                                    i < activeTicks && speedKmh > speedLimit -> Color(0xFFEF4444)
+                                    i < activeTicks && isOverSpeed -> Color(0xFFEF4444)
                                     i < activeTicks -> Color(0xFF22C55E)
                                     else -> subTextColor.copy(alpha = 0.22f)
                                 }
@@ -380,7 +469,7 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                     }
                 }
 
-                // RIGHT AREA: TOP WIDGETS + OPEN 3D CAR STAGE
+                // RIGHT AREA: TOP WIDGETS + 3D CAR STAGE WITH HEADLIGHT & BRAKE GLOW
                 Column(
                     modifier = Modifier
                         .weight(0.70f)
@@ -394,7 +483,7 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                             .weight(0.32f),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // MUSIC CARD (Matches Screenshot Layout)
+                        // MUSIC CARD
                         Row(
                             modifier = Modifier
                                 .weight(1.35f)
@@ -406,7 +495,6 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            // Album Art Box
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
@@ -419,7 +507,6 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                                 Icon(Icons.Default.MusicNote, null, tint = subTextColor, modifier = Modifier.size(26.dp))
                             }
 
-                            // Track Info & Progress Bar
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
@@ -446,7 +533,6 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                                 }
                             }
 
-                            // Media Controls (Orange-ringed Play/Pause)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 IconButton(onClick = { sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS) }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Default.SkipPrevious, null, tint = textColor, modifier = Modifier.size(18.dp))
@@ -508,12 +594,68 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                         }
                     }
 
-                    // OPEN STUDIO 3D HONDA FIT GP5 STAGE (No Box Border!)
+                    // OPEN STUDIO 3D HONDA FIT GP5 STAGE + HEADLIGHT / BRAKE LIGHT EFFECTS
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.68f)
                     ) {
+                        // Layer 1: Floor Underglow + Night Headlight Low-Beam + Brake Glow
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val w = size.width
+                            val h = size.height
+
+                            // Soft Underglow on Studio Floor
+                            drawOval(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        (if (isOverSpeed) Color.Red else accent).copy(alpha = if (isNightMode) 0.28f else 0.14f),
+                                        Color.Transparent
+                                    ),
+                                    center = Offset(w * 0.50f, h * 0.80f),
+                                    radius = w * 0.36f
+                                ),
+                                topLeft = Offset(w * 0.14f, h * 0.65f),
+                                size = androidx.compose.ui.geometry.Size(w * 0.72f, h * 0.30f)
+                            )
+
+                            // Headlight Low Beam Cone on Floor (When Night Mode is ON & not spinning)
+                            if (isNightMode) {
+                                val beamPath = Path().apply {
+                                    moveTo(w * 0.24f, h * 0.62f)
+                                    lineTo(w * 0.02f, h * 0.88f)
+                                    lineTo(w * 0.28f, h * 0.90f)
+                                    close()
+                                }
+                                drawPath(
+                                    path = beamPath,
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color(0xFFE0F2FE).copy(alpha = 0.22f),
+                                            Color.White.copy(alpha = 0.45f)
+                                        ),
+                                        startX = w * 0.02f,
+                                        endX = w * 0.28f
+                                    )
+                                )
+                                // Rear Taillight Glow (Brighter when braking!)
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            Color(0xFFFF1744).copy(alpha = if (isBraking) 0.75f else 0.32f),
+                                            Color.Transparent
+                                        ),
+                                        center = Offset(w * 0.78f, h * 0.55f),
+                                        radius = if (isBraking) w * 0.14f else w * 0.09f
+                                    ),
+                                    radius = if (isBraking) w * 0.14f else w * 0.09f,
+                                    center = Offset(w * 0.78f, h * 0.55f)
+                                )
+                            }
+                        }
+
+                        // Layer 2: Real-Time 3D Honda Fit GP5 Model
                         val engine = rememberEngine()
                         val modelLoader = rememberModelLoader(engine)
                         val cameraNode = rememberCameraNode(engine).apply {
@@ -525,7 +667,26 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                             targetPosition = centerNode.worldPosition
                         )
                         val mainLightNode = rememberMainLightNode(engine) {
-                            intensity = if (isNightMode) 75_000f else 125_000f
+                            intensity = if (isNightMode) 82_000f else 125_000f
+                        }
+
+                        val carModelNode = remember {
+                            ModelNode(
+                                modelInstance = modelLoader.createModelInstance(
+                                    assetFileLocation = "models/fit_gp5.glb"
+                                ),
+                                scaleToUnits = 1.95f
+                            )
+                        }
+
+                        // Showroom Auto-Rotate when Parked (speed < 5 km/h)
+                        var currentAngle by remember { mutableFloatStateOf(0f) }
+                        LaunchedEffect(isAutoRotate, speedKmh) {
+                            while (isAutoRotate && speedKmh < 5) {
+                                currentAngle = (currentAngle + 0.45f) % 360f
+                                carModelNode.rotation = Rotation(y = currentAngle)
+                                delay(16L) // ~60 FPS smooth rotation
+                            }
                         }
 
                         Scene(
@@ -536,25 +697,13 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
                             cameraManipulator = cameraManipulator,
                             mainLightNode = mainLightNode,
                             isOpaque = false,
-                            childNodes = listOf(
-                                centerNode,
-                                rememberNode(engine) {
-                                    addChildNode(
-                                        ModelNode(
-                                            modelInstance = modelLoader.createModelInstance(
-                                                assetFileLocation = "models/fit_gp5.glb"
-                                            ),
-                                            scaleToUnits = 1.95f
-                                        )
-                                    )
-                                }
-                            )
+                            childNodes = listOf(centerNode, carModelNode)
                         )
                     }
                 }
             }
 
-            // 3. BOTTOM 8-ICON DOCK (Matches Screenshot)
+            // 3. BOTTOM 8-ICON DOCK
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -602,6 +751,98 @@ fun FitGP5LauncherApp(initialNightMode: Boolean) {
         if (showAppDrawer) {
             AppDrawerOverlay(context = context, onDismiss = { showAppDrawer = false })
         }
+    }
+}
+
+@Composable
+fun StudioBackgroundCanvas(
+    isNightMode: Boolean,
+    accent: Color,
+    secondaryGlow: Color,
+    alertAlpha: Float
+) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        val horizonY = h * 0.72f
+
+        if (isNightMode) {
+            // Ambient Studio Wall Glow
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(accent.copy(alpha = 0.16f + alertAlpha * 0.2f), Color.Transparent),
+                    center = Offset(w * 0.65f, h * 0.56f),
+                    radius = w * 0.42f
+                ),
+                radius = w * 0.42f,
+                center = Offset(w * 0.65f, h * 0.56f)
+            )
+
+            // Secondary Skyline Accent Glow
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(secondaryGlow.copy(alpha = 0.08f), Color.Transparent),
+                    center = Offset(w * 0.25f, h * 0.30f),
+                    radius = w * 0.35f
+                ),
+                radius = w * 0.35f,
+                center = Offset(w * 0.25f, h * 0.30f)
+            )
+
+            // Glossy Studio Floor Gradient
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFF0E1218), Color(0xFF040507)),
+                    startY = horizonY,
+                    endY = h
+                ),
+                topLeft = Offset(0f, horizonY),
+                size = androidx.compose.ui.geometry.Size(w, h - horizonY)
+            )
+
+            // Glowing Studio Horizon Strip
+            drawLine(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        accent.copy(alpha = 0.45f),
+                        secondaryGlow.copy(alpha = 0.35f),
+                        Color.Transparent
+                    )
+                ),
+                start = Offset(w * 0.20f, horizonY),
+                end = Offset(w * 0.96f, horizonY),
+                strokeWidth = 2.5f
+            )
+        } else {
+            // Bright Studio Floor in Day Mode
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFFD8E0EA), Color(0xFFEEF2F6)),
+                    startY = horizonY,
+                    endY = h
+                ),
+                topLeft = Offset(0f, horizonY),
+                size = androidx.compose.ui.geometry.Size(w, h - horizonY)
+            )
+            drawLine(
+                color = Color.White.copy(alpha = 0.7f),
+                start = Offset(0f, horizonY),
+                end = Offset(w, horizonY),
+                strokeWidth = 2f
+            )
+        }
+    }
+}
+
+suspend fun fetchWeatherTemp(lat: Double, lon: Double): String? = withContext(Dispatchers.IO) {
+    try {
+        val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true"
+        val json = JSONObject(URL(url).readText())
+        val temp = json.getJSONObject("current_weather").getDouble("temperature").roundToInt()
+        "${temp}°C"
+    } catch (_: Exception) {
+        null
     }
 }
 
