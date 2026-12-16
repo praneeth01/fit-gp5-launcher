@@ -319,7 +319,7 @@ fun FitGP5LauncherApp() {
 
                         // 3D Auto-Rotate Toggle
                         CircleTopButton(
-                            icon = Icons.Default.ThreeSixty,
+                            icon = Icons.Default.Refresh,
                             bg = if (isAutoRotate) accent.copy(alpha = 0.22f) else cardColor,
                             border = if (isAutoRotate) accent else borderColor,
                             tint = if (isAutoRotate) accent else subTextColor
