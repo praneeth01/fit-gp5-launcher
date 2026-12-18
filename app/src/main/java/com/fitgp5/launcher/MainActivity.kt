@@ -110,11 +110,23 @@ fun FitGP5LauncherApp() {
     val config = LocalConfiguration.current
     val systemNight = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-    // Auto-syncs when Car Headlights trigger system Night Mode, still manually toggleable
     var isNightMode by remember(systemNight) { mutableStateOf(true) }
     var currentStyle by remember { mutableStateOf(LauncherStyle.CLASSIC) }
     var isAutoRotate by remember { mutableStateOf(true) }
     var showAppDrawer by remember { mutableStateOf(false) }
+
+    // Phase 3: Live Music & Google Maps Next Turn State
+    val musicState by LiveDataBridge.musicState.collectAsState()
+    val navState by LiveDataBridge.navState.collectAsState()
+    var hasNotifAccess by remember { mutableStateOf(isNotificationAccessGranted(context)) }
+
+    // Refresh Notification Access status every 3s (updates right after user returns from Settings)
+    LaunchedEffect(Unit) {
+        while (true) {
+            hasNotifAccess = isNotificationAccessGranted(context)
+            delay(3000)
+        }
+    }
 
     // GPS Telemetry & Brake Detection
     var speedKmh by remember { mutableIntStateOf(0) }
@@ -124,7 +136,7 @@ fun FitGP5LauncherApp() {
     var heading by remember { mutableStateOf("E") }
     var speedLimit by remember { mutableIntStateOf(80) }
     var lastAlertTime by remember { mutableLongStateOf(0L) }
-    var currentLat by remember { mutableDoubleStateOf(6.7132) } // Default Panadura/Colombo
+    var currentLat by remember { mutableDoubleStateOf(6.7132) }
     var currentLon by remember { mutableDoubleStateOf(79.9026) }
     var weatherTemp by remember { mutableStateOf("--°C") }
 
@@ -144,7 +156,7 @@ fun FitGP5LauncherApp() {
         }
     }
 
-    // Live Weather Fetch (Free Open-Meteo API, updates every 15 mins)
+    // Live Weather Fetch (Open-Meteo API)
     LaunchedEffect(Unit) {
         while (true) {
             val temp = fetchWeatherTemp(currentLat, currentLon)
@@ -177,7 +189,6 @@ fun FitGP5LauncherApp() {
         }
     }
 
-    // Auto-clear brake light after 1.5s
     LaunchedEffect(isBraking) {
         if (isBraking) {
             delay(1500)
@@ -185,7 +196,7 @@ fun FitGP5LauncherApp() {
         }
     }
 
-    // Live GPS Listener + Speed Alert Chime + Brake Detection
+    // Live GPS Listener + Speed Alert + Brake Detection
     DisposableEffect(hasLocationPermission) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         var lastLocation: Location? = null
@@ -225,7 +236,6 @@ fun FitGP5LauncherApp() {
         onDispose { locationManager.removeUpdates(listener) }
     }
 
-    // Pulsing Red Alert when over speed limit
     val isOverSpeed = speedKmh > speedLimit
     val infiniteTransition = rememberInfiniteTransition(label = "alert")
     val alertPulse by infiniteTransition.animateFloat(
@@ -238,7 +248,6 @@ fun FitGP5LauncherApp() {
         label = "pulse"
     )
 
-    // Theme Palette
     val bgTop = if (isNightMode) Color(0xFF07090D) else Color(0xFFE6EBF2)
     val bgBottom = if (isNightMode) Color(0xFF030406) else Color(0xFFF5F7FA)
     val cardColor = if (isNightMode) Color(0xFF11151C).copy(alpha = 0.82f) else Color.White.copy(alpha = 0.86f)
@@ -252,7 +261,6 @@ fun FitGP5LauncherApp() {
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
     ) {
-        // 0. STUDIO GARAGE / SKYLINE BACKGROUND LAYER
         StudioBackgroundCanvas(
             isNightMode = isNightMode,
             accent = if (isOverSpeed) Color(0xFFEF4444) else accent,
@@ -273,7 +281,6 @@ fun FitGP5LauncherApp() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Left: Home Icon + Greeting + Date
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Default.Home,
@@ -288,7 +295,6 @@ fun FitGP5LauncherApp() {
                         }
                     }
 
-                    // Center: Clean Clock
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(timeMain, color = textColor, fontSize = 28.sp, fontWeight = FontWeight.Light)
                         Spacer(Modifier.width(4.dp))
@@ -301,8 +307,29 @@ fun FitGP5LauncherApp() {
                         )
                     }
 
-                    // Right: Weather, 3D Auto-Rotate, Style, Night/Day Pill
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        // One-Tap Notification Access Button (Only visible until enabled!)
+                        if (!hasNotifAccess) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(accent.copy(alpha = 0.2f))
+                                    .border(1.dp, accent, RoundedCornerShape(18.dp))
+                                    .clickable {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.NotificationsActive, null, tint = accent, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("LIVE DATA", color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
                         // Weather Pill
                         Row(
                             modifier = Modifier
@@ -333,7 +360,7 @@ fun FitGP5LauncherApp() {
                             currentStyle = LauncherStyle.entries[next]
                         }
 
-                        // Night / Day & Headlights Toggle
+                        // Night / Day Toggle
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(20.dp))
@@ -392,7 +419,6 @@ fun FitGP5LauncherApp() {
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.clickable {
-                                // Tap to cycle speed limit: 60 -> 80 -> 100 -> 120
                                 speedLimit = when (speedLimit) {
                                     60 -> 80
                                     80 -> 100
@@ -403,7 +429,6 @@ fun FitGP5LauncherApp() {
                         )
                     }
 
-                    // Segmented LED Gauge
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -452,7 +477,6 @@ fun FitGP5LauncherApp() {
                         }
                     }
 
-                    // Bottom Row: TRIP | DRIVE | HEADING
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Column {
                             Text("TRIP", color = subTextColor, fontSize = 9.sp, letterSpacing = 0.5.sp)
@@ -469,21 +493,20 @@ fun FitGP5LauncherApp() {
                     }
                 }
 
-                // RIGHT AREA: TOP WIDGETS + 3D CAR STAGE WITH HEADLIGHT & BRAKE GLOW
+                // RIGHT AREA: LIVE MUSIC + LIVE NEXT TURN + 3D CAR STAGE
                 Column(
                     modifier = Modifier
                         .weight(0.70f)
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // TOP WIDGETS ROW (MUSIC + NEXT TURN)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.32f),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // MUSIC CARD
+                        // LIVE MUSIC CARD
                         Row(
                             modifier = Modifier
                                 .weight(1.35f)
@@ -504,7 +527,12 @@ fun FitGP5LauncherApp() {
                                     .clickable { launchPackage(context, "org.videolan.vlc") },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.MusicNote, null, tint = subTextColor, modifier = Modifier.size(26.dp))
+                                Icon(
+                                    imageVector = Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                    tint = if (musicState.isPlaying) accent else subTextColor,
+                                    modifier = Modifier.size(26.dp)
+                                )
                             }
 
                             Column(
@@ -513,24 +541,28 @@ fun FitGP5LauncherApp() {
                                     .clickable { launchPackage(context, "org.videolan.vlc") },
                                 verticalArrangement = Arrangement.Center
                             ) {
-                                Text("MUSIC", color = accent, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                                Text("VLC Player", color = textColor, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("Tap to play", color = subTextColor, fontSize = 11.sp, maxLines = 1)
-                                Spacer(Modifier.height(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(3.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(subTextColor.copy(alpha = 0.25f))
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth(0.35f)
-                                            .fillMaxHeight()
-                                            .background(accent)
-                                    )
-                                }
+                                Text(
+                                    text = if (musicState.isPlaying) "NOW PLAYING" else "MUSIC",
+                                    color = accent,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.sp
+                                )
+                                Text(
+                                    text = musicState.title,
+                                    color = textColor,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = musicState.artist,
+                                    color = subTextColor,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -546,7 +578,12 @@ fun FitGP5LauncherApp() {
                                         .clickable { sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.Default.PlayArrow, null, tint = textColor, modifier = Modifier.size(20.dp))
+                                    Icon(
+                                        imageVector = if (musicState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        tint = textColor,
+                                        modifier = Modifier.size(20.dp)
+                                    )
                                 }
                                 IconButton(onClick = { sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_NEXT) }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Default.SkipNext, null, tint = textColor, modifier = Modifier.size(18.dp))
@@ -554,24 +591,47 @@ fun FitGP5LauncherApp() {
                             }
                         }
 
-                        // NEXT TURN / QUICK NAV CARD
+                        // LIVE GOOGLE MAPS NEXT TURN CARD
+                        val turnIcon = remember(navState.instruction) {
+                            val lower = navState.instruction.lowercase()
+                            when {
+                                lower.contains("left") -> Icons.Default.TurnLeft
+                                lower.contains("right") -> Icons.Default.TurnRight
+                                navState.isNavigating -> Icons.Default.ArrowUpward
+                                else -> Icons.Default.TurnRight
+                            }
+                        }
+
                         Column(
                             modifier = Modifier
                                 .weight(0.95f)
                                 .fillMaxHeight()
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(cardColor)
-                                .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+                                .border(1.dp, if (navState.isNavigating) accent.copy(alpha = 0.6f) else borderColor, RoundedCornerShape(16.dp))
                                 .clickable { openMapsQuery(context, "geo:0,0?q=") }
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("NEXT TURN", color = accent, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(Icons.Default.TurnRight, null, tint = accent, modifier = Modifier.size(26.dp))
+                                Icon(turnIcon, null, tint = accent, modifier = Modifier.size(26.dp))
                                 Column {
-                                    Text("Google Maps", color = textColor, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                    Text("Tap to navigate", color = subTextColor, fontSize = 10.sp, maxLines = 1)
+                                    Text(
+                                        text = navState.distance,
+                                        color = textColor,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = navState.instruction,
+                                        color = subTextColor,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -600,12 +660,10 @@ fun FitGP5LauncherApp() {
                             .fillMaxWidth()
                             .weight(0.68f)
                     ) {
-                        // Layer 1: Floor Underglow + Night Headlight Low-Beam + Brake Glow
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val w = size.width
                             val h = size.height
 
-                            // Soft Underglow on Studio Floor
                             drawOval(
                                 brush = Brush.radialGradient(
                                     colors = listOf(
@@ -619,7 +677,6 @@ fun FitGP5LauncherApp() {
                                 size = androidx.compose.ui.geometry.Size(w * 0.72f, h * 0.30f)
                             )
 
-                            // Headlight Low Beam Cone on Floor (When Night Mode is ON & not spinning)
                             if (isNightMode) {
                                 val beamPath = Path().apply {
                                     moveTo(w * 0.24f, h * 0.62f)
@@ -639,7 +696,6 @@ fun FitGP5LauncherApp() {
                                         endX = w * 0.28f
                                     )
                                 )
-                                // Rear Taillight Glow (Brighter when braking!)
                                 drawCircle(
                                     brush = Brush.radialGradient(
                                         colors = listOf(
@@ -655,7 +711,6 @@ fun FitGP5LauncherApp() {
                             }
                         }
 
-                        // Layer 2: Real-Time 3D Honda Fit GP5 Model
                         val engine = rememberEngine()
                         val modelLoader = rememberModelLoader(engine)
                         val cameraNode = rememberCameraNode(engine).apply {
@@ -679,13 +734,12 @@ fun FitGP5LauncherApp() {
                             )
                         }
 
-                        // Showroom Auto-Rotate when Parked (speed < 5 km/h)
                         var currentAngle by remember { mutableFloatStateOf(0f) }
                         LaunchedEffect(isAutoRotate, speedKmh) {
                             while (isAutoRotate && speedKmh < 5) {
                                 currentAngle = (currentAngle + 0.45f) % 360f
                                 carModelNode.rotation = Rotation(y = currentAngle)
-                                delay(16L) // ~60 FPS smooth rotation
+                                delay(16L)
                             }
                         }
 
@@ -747,11 +801,15 @@ fun FitGP5LauncherApp() {
             }
         }
 
-        // APP DRAWER OVERLAY
         if (showAppDrawer) {
             AppDrawerOverlay(context = context, onDismiss = { showAppDrawer = false })
         }
     }
+}
+
+fun isNotificationAccessGranted(context: Context): Boolean {
+    val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+    return flat != null && flat.contains(context.packageName)
 }
 
 @Composable
@@ -767,7 +825,6 @@ fun StudioBackgroundCanvas(
         val horizonY = h * 0.72f
 
         if (isNightMode) {
-            // Ambient Studio Wall Glow
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(accent.copy(alpha = 0.16f + alertAlpha * 0.2f), Color.Transparent),
@@ -778,7 +835,6 @@ fun StudioBackgroundCanvas(
                 center = Offset(w * 0.65f, h * 0.56f)
             )
 
-            // Secondary Skyline Accent Glow
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(secondaryGlow.copy(alpha = 0.08f), Color.Transparent),
@@ -789,7 +845,6 @@ fun StudioBackgroundCanvas(
                 center = Offset(w * 0.25f, h * 0.30f)
             )
 
-            // Glossy Studio Floor Gradient
             drawRect(
                 brush = Brush.verticalGradient(
                     colors = listOf(Color(0xFF0E1218), Color(0xFF040507)),
@@ -800,7 +855,6 @@ fun StudioBackgroundCanvas(
                 size = androidx.compose.ui.geometry.Size(w, h - horizonY)
             )
 
-            // Glowing Studio Horizon Strip
             drawLine(
                 brush = Brush.horizontalGradient(
                     colors = listOf(
@@ -815,7 +869,6 @@ fun StudioBackgroundCanvas(
                 strokeWidth = 2.5f
             )
         } else {
-            // Bright Studio Floor in Day Mode
             drawRect(
                 brush = Brush.verticalGradient(
                     colors = listOf(Color(0xFFD8E0EA), Color(0xFFEEF2F6)),
