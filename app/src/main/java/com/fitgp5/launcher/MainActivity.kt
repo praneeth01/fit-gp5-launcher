@@ -12,6 +12,7 @@ import android.location.LocationManager
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -20,15 +21,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.*
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,11 +44,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -110,17 +119,25 @@ fun FitGP5LauncherApp() {
     val config = LocalConfiguration.current
     val systemNight = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
+    // Honda Welcome Splash Screen (2.5 seconds on boot)
+    var showSplash by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        delay(2500)
+        showSplash = false
+    }
+
     var isNightMode by remember(systemNight) { mutableStateOf(true) }
     var currentStyle by remember { mutableStateOf(LauncherStyle.CLASSIC) }
     var isAutoRotate by remember { mutableStateOf(true) }
     var showAppDrawer by remember { mutableStateOf(false) }
+    var showObdDialog by remember { mutableStateOf(false) }
 
-    // Phase 3: Live Music & Google Maps Next Turn State
+    // Phase 3 & 4 States: Live Music, Maps Next Turn, OBD-II
     val musicState by LiveDataBridge.musicState.collectAsState()
     val navState by LiveDataBridge.navState.collectAsState()
+    val obdState by ObdManager.state.collectAsState()
     var hasNotifAccess by remember { mutableStateOf(isNotificationAccessGranted(context)) }
 
-    // Refresh Notification Access status every 3s (updates right after user returns from Settings)
     LaunchedEffect(Unit) {
         while (true) {
             hasNotifAccess = isNotificationAccessGranted(context)
@@ -146,13 +163,22 @@ fun FitGP5LauncherApp() {
         )
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasLocationPermission = granted }
+    val multiPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        hasLocationPermission = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true || hasLocationPermission
+    }
 
     LaunchedEffect(Unit) {
-        if (!hasLocationPermission) {
-            permissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        val needed = mutableListOf<String>()
+        if (!hasLocationPermission) needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            multiPermissionLauncher.launch(needed.toTypedArray())
         }
     }
 
@@ -237,10 +263,13 @@ fun FitGP5LauncherApp() {
     }
 
     val isOverSpeed = speedKmh > speedLimit
+    val isObdAlert = obdState.isConnected && (obdState.coolantTemp > 105 || obdState.faultCodes.isNotEmpty())
+    val hasCriticalAlert = isOverSpeed || isObdAlert
+
     val infiniteTransition = rememberInfiniteTransition(label = "alert")
     val alertPulse by infiniteTransition.animateFloat(
         initialValue = 0.2f,
-        targetValue = 0.6f,
+        targetValue = 0.65f,
         animationSpec = infiniteRepeatable(
             animation = tween(500, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
@@ -263,9 +292,9 @@ fun FitGP5LauncherApp() {
     ) {
         StudioBackgroundCanvas(
             isNightMode = isNightMode,
-            accent = if (isOverSpeed) Color(0xFFEF4444) else accent,
+            accent = if (hasCriticalAlert) Color(0xFFEF4444) else accent,
             secondaryGlow = currentStyle.glowSecondary,
-            alertAlpha = if (isOverSpeed) alertPulse else 0f
+            alertAlpha = if (hasCriticalAlert) alertPulse else 0f
         )
 
         Column(
@@ -308,7 +337,7 @@ fun FitGP5LauncherApp() {
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        // One-Tap Notification Access Button (Only visible until enabled!)
+                        // One-Tap Live Data Permission (Hides once enabled)
                         if (!hasNotifAccess) {
                             Row(
                                 modifier = Modifier
@@ -328,6 +357,31 @@ fun FitGP5LauncherApp() {
                                 Spacer(Modifier.width(4.dp))
                                 Text("LIVE DATA", color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
+                        }
+
+                        // OBD-II Bluetooth Pill Button
+                        val obdColor = when {
+                            isObdAlert -> Color(0xFFEF4444)
+                            obdState.isConnected -> Color(0xFF22C55E)
+                            else -> subTextColor
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(if (obdState.isConnected) obdColor.copy(alpha = 0.16f) else cardColor)
+                                .border(1.dp, if (obdState.isConnected) obdColor else borderColor, RoundedCornerShape(18.dp))
+                                .clickable { showObdDialog = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Bluetooth, null, tint = obdColor, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (obdState.isConnected) "${obdState.coolantTemp}°C" else "OBD",
+                                color = if (obdState.isConnected) obdColor else textColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
 
                         // Weather Pill
@@ -399,14 +453,14 @@ fun FitGP5LauncherApp() {
                     .padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // LEFT: SEGMENTED LED SPEEDOMETER CARD
+                // LEFT: SEGMENTED LED SPEEDOMETER + LIVE OBD RPM
                 Column(
                     modifier = Modifier
                         .weight(0.30f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(16.dp))
                         .background(cardColor)
-                        .border(1.dp, if (isOverSpeed) Color.Red else borderColor, RoundedCornerShape(16.dp))
+                        .border(1.dp, if (hasCriticalAlert) Color.Red else borderColor, RoundedCornerShape(16.dp))
                         .padding(14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween
@@ -474,6 +528,15 @@ fun FitGP5LauncherApp() {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("$speedKmh", color = textColor, fontSize = 38.sp, fontWeight = FontWeight.Bold)
                             Text("KM/H", color = subTextColor, fontSize = 10.sp, letterSpacing = 1.sp)
+                            if (obdState.isConnected) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "${obdState.rpm} RPM",
+                                    color = accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
 
@@ -483,8 +546,13 @@ fun FitGP5LauncherApp() {
                             Text(String.format("%.1f km", tripKm), color = textColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("DRIVE", color = subTextColor, fontSize = 9.sp, letterSpacing = 0.5.sp)
-                            Text("$driveMinutes min", color = textColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (obdState.isConnected) "BATT" else "DRIVE", color = subTextColor, fontSize = 9.sp, letterSpacing = 0.5.sp)
+                            Text(
+                                text = if (obdState.isConnected) obdState.voltage else "$driveMinutes min",
+                                color = textColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text("HEADING", color = subTextColor, fontSize = 9.sp, letterSpacing = 0.5.sp)
@@ -667,14 +735,14 @@ fun FitGP5LauncherApp() {
                             drawOval(
                                 brush = Brush.radialGradient(
                                     colors = listOf(
-                                        (if (isOverSpeed) Color.Red else accent).copy(alpha = if (isNightMode) 0.28f else 0.14f),
+                                        (if (hasCriticalAlert) Color.Red else accent).copy(alpha = if (isNightMode) 0.28f else 0.14f),
                                         Color.Transparent
                                     ),
                                     center = Offset(w * 0.50f, h * 0.80f),
                                     radius = w * 0.36f
                                 ),
                                 topLeft = Offset(w * 0.14f, h * 0.65f),
-                                size = androidx.compose.ui.geometry.Size(w * 0.72f, h * 0.30f)
+                                size = Size(w * 0.72f, h * 0.30f)
                             )
 
                             if (isNightMode) {
@@ -801,9 +869,230 @@ fun FitGP5LauncherApp() {
             }
         }
 
+        // APP DRAWER OVERLAY
         if (showAppDrawer) {
             AppDrawerOverlay(context = context, onDismiss = { showAppDrawer = false })
         }
+
+        // OBD-II BLUETOOTH & DIAGNOSTICS OVERLAY
+        if (showObdDialog) {
+            ObdScannerOverlay(
+                obdState = obdState,
+                accent = accent,
+                onDismiss = { showObdDialog = false }
+            )
+        }
+
+        // HONDA FIT GP5 WELCOME SPLASH SCREEN
+        AnimatedVisibility(
+            visible = showSplash,
+            enter = fadeIn(),
+            exit = fadeOut(animationSpec = tween(500))
+        ) {
+            HondaWelcomeSplash(accent = accent, onSkip = { showSplash = false })
+        }
+    }
+}
+
+@Composable
+fun HondaWelcomeSplash(accent: Color, onSkip: () -> Unit) {
+    val alphaAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        alphaAnim.animateTo(1f, animationSpec = tween(900, easing = FastOutSlowInEasing))
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF040609))
+            .clickable { onSkip() },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            // Crisp Metallic Honda-style Emblem drawn on Canvas
+            Canvas(modifier = Modifier.size(110.dp)) {
+                val w = size.width
+                val h = size.height
+                val strokeColor = Color.White.copy(alpha = alphaAnim.value)
+
+                // Outer Rounded Emblem Frame
+                drawRoundRect(
+                    color = strokeColor,
+                    topLeft = Offset(w * 0.08f, h * 0.14f),
+                    size = Size(w * 0.84f, h * 0.72f),
+                    cornerRadius = CornerRadius(w * 0.18f, w * 0.18f),
+                    style = Stroke(width = 7f)
+                )
+
+                // Classic Tapered "H" Emblem
+                val hPath = Path().apply {
+                    moveTo(w * 0.28f, h * 0.22f)
+                    lineTo(w * 0.34f, h * 0.78f)
+                    moveTo(w * 0.72f, h * 0.22f)
+                    lineTo(w * 0.66f, h * 0.78f)
+                    moveTo(w * 0.31f, h * 0.54f)
+                    lineTo(w * 0.69f, h * 0.54f)
+                }
+                drawPath(
+                    path = hPath,
+                    color = strokeColor,
+                    style = Stroke(width = 9f, cap = StrokeCap.Round)
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "HONDA",
+                color = Color.White.copy(alpha = alphaAnim.value),
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 8.sp
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "FIT GP5 • HYBRID",
+                color = accent.copy(alpha = alphaAnim.value),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 4.sp
+            )
+        }
+    }
+}
+
+@SuppressLint("MissingPermission")
+@Composable
+fun ObdScannerOverlay(obdState: ObdState, accent: Color, onDismiss: () -> Unit) {
+    val devices = remember { ObdManager.getPairedDevices() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xEE07090D))
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.75f)
+                .fillMaxHeight(0.88f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF131720))
+                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("OBD-II BLUETOOTH (ELM327)", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    Text(obdState.statusText, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, null, tint = Color.White)
+                }
+            }
+
+            // Live Telemetry Strip
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ObdStatBox("ENGINE RPM", "${obdState.rpm}", accent, Modifier.weight(1f))
+                ObdStatBox("COOLANT", "${obdState.coolantTemp} °C", if (obdState.coolantTemp > 105) Color.Red else Color(0xFF22C55E), Modifier.weight(1f))
+                ObdStatBox("BATTERY", obdState.voltage, Color(0xFF38BDF8), Modifier.weight(1f))
+            }
+
+            if (obdState.isConnected) {
+                // Connected View: Fault Code Scanner + Disconnect
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { ObdManager.scanFaultCodes() },
+                            colors = ButtonDefaults.buttonColors(containerColor = accent)
+                        ) {
+                            Icon(Icons.Default.Warning, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Scan Fault Codes")
+                        }
+                        OutlinedButton(onClick = { ObdManager.disconnect() }) {
+                            Text("Disconnect", color = Color.White)
+                        }
+                    }
+
+                    if (obdState.faultCodes.isNotEmpty()) {
+                        Text(
+                            text = "Detected Codes: ${obdState.faultCodes.joinToString(", ")}",
+                            color = Color(0xFFEF4444),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else {
+                        Text(
+                            text = "Engine OK • Tap 'Scan Fault Codes' to check ECU.",
+                            color = Color(0xFF9CA3AF),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            } else {
+                // Paired Bluetooth Devices List
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Select Paired ELM327 / OBD-II Device:",
+                        color = Color(0xFF9CA3AF),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                    if (devices.isEmpty()) {
+                        Text(
+                            text = "No paired Bluetooth devices found. Pair your ELM327 in Android Bluetooth Settings first.",
+                            color = Color(0xFFF59E0B),
+                            fontSize = 13.sp
+                        )
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(devices) { dev ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF1D2432))
+                                        .clickable { ObdManager.connect(dev) }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(dev.name ?: "Unknown Device", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text("CONNECT", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ObdStatBox(label: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF1B212E))
+            .padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(label, color = Color(0xFF9CA3AF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(value, color = valueColor, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
     }
 }
 
@@ -852,7 +1141,7 @@ fun StudioBackgroundCanvas(
                     endY = h
                 ),
                 topLeft = Offset(0f, horizonY),
-                size = androidx.compose.ui.geometry.Size(w, h - horizonY)
+                size = Size(w, h - horizonY)
             )
 
             drawLine(
@@ -876,7 +1165,7 @@ fun StudioBackgroundCanvas(
                     endY = h
                 ),
                 topLeft = Offset(0f, horizonY),
-                size = androidx.compose.ui.geometry.Size(w, h - horizonY)
+                size = Size(w, h - horizonY)
             )
             drawLine(
                 color = Color.White.copy(alpha = 0.7f),
